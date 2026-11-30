@@ -48,7 +48,7 @@ enum WorkerBackpressureProbe {
             worker.submit(buffer)
             Thread.sleep(forTimeInterval: 0.1)
         }
-        worker.finish { captions in transcript = captions.map(\.text).joined(separator: " "); finished.signal() }
+        worker.finish { lines, _ in transcript = lines.map(\.text).joined(separator: " "); finished.signal() }
         guard finished.wait(timeout: .now() + 45) == .success else {
             fatalError("Recognition did not finish")
         }

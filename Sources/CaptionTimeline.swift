@@ -60,9 +60,29 @@ struct CaptionTimeline {
         }
     }
 
-    /// 末尾增加一句已经定稿的字幕；前面的句子和译文都不动。
-    mutating func append(english: String) {
-        lines.append(CaptionLine(english: english, chinese: nil))
+    /// 按行更新：行号固定，已有的译文保留，直到新译文替换它。返回是否有变化。
+    @discardableResult
+    mutating func setLines(_ english: [String]) -> Bool {
+        var changed = lines.count != english.count
+        if lines.count > english.count { lines.removeLast(lines.count - english.count) }
+        marks = marks.filter { $0.key < english.count }
+        for (index, text) in english.enumerated() {
+            if index >= lines.count {
+                lines.append(CaptionLine(english: text, chinese: nil))
+            } else if lines[index].english != text {
+                lines[index] = CaptionLine(english: text, chinese: lines[index].chinese)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// 行号固定时，较早提交的译文也先显示，随后由更新的译文替换。
+    @discardableResult
+    mutating func applyTranslation(line: Int, chinese: String) -> Bool {
+        guard lines.indices.contains(line) else { return false }
+        lines[line].chinese = chinese
+        return true
     }
 
     private static func continuesSameLine(_ old: String, _ new: String) -> Bool {
@@ -90,9 +110,9 @@ struct CaptionTimeline {
         stamp.map { $0 + stampSeparator } ?? ""
     }
 
-    func displayText(limit: Int = .max, stamp: (Int) -> String?) -> String {
-        guard !lines.isEmpty, limit > 0 else { return "正在等待讲话…" }
-        return lines.prefix(limit).enumerated().map { index, line in
+    func displayText(stamp: (Int) -> String?) -> String {
+        guard !lines.isEmpty else { return "正在等待讲话…" }
+        return lines.enumerated().map { index, line in
             let english = Self.stampPrefix(stamp(index)) + (marks[index] != nil ? Self.markSymbol : "") + line.english
             guard let chinese = line.chinese, !chinese.isEmpty else { return english }
             return "\(english)\n\(chinese)"

@@ -41,7 +41,7 @@ enum LongRunProbe {
         }
         let finishedRecognition = DispatchSemaphore(value: 0)
         var finalText = ""
-        worker.finish { captions in finalText = captions.map(\.text).joined(separator: " "); finishedRecognition.signal() }
+        worker.finish { lines, _ in finalText = lines.map(\.text).joined(separator: " "); finishedRecognition.signal() }
         guard finishedRecognition.wait(timeout: .now() + 20) == .success else {
             fatalError("Recognizer did not finish")
         }
