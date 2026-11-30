@@ -29,7 +29,7 @@ enum WorkerProbe {
         }
         let done = DispatchSemaphore(value: 0)
         var finalText = ""
-        worker.finish { text in finalText = text; done.signal() }
+        worker.finish { captions in finalText = captions.map(\.text).joined(separator: " "); done.signal() }
         guard done.wait(timeout: .now() + 20) == .success else { exit(1) }
         print(finalText)
         if finalText.isEmpty { exit(1) }

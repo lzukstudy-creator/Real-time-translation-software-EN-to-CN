@@ -60,6 +60,11 @@ struct CaptionTimeline {
         }
     }
 
+    /// 末尾增加一句已经定稿的字幕；前面的句子和译文都不动。
+    mutating func append(english: String) {
+        lines.append(CaptionLine(english: english, chinese: nil))
+    }
+
     private static func continuesSameLine(_ old: String, _ new: String) -> Bool {
         if old == new { return true }
         let before = old.lowercased().split(whereSeparator: \.isWhitespace)
@@ -85,9 +90,9 @@ struct CaptionTimeline {
         stamp.map { $0 + stampSeparator } ?? ""
     }
 
-    func displayText(stamp: (Int) -> String?) -> String {
-        guard !lines.isEmpty else { return "正在等待讲话…" }
-        return lines.enumerated().map { index, line in
+    func displayText(limit: Int = .max, stamp: (Int) -> String?) -> String {
+        guard !lines.isEmpty, limit > 0 else { return "正在等待讲话…" }
+        return lines.prefix(limit).enumerated().map { index, line in
             let english = Self.stampPrefix(stamp(index)) + (marks[index] != nil ? Self.markSymbol : "") + line.english
             guard let chinese = line.chinese, !chinese.isEmpty else { return english }
             return "\(english)\n\(chinese)"

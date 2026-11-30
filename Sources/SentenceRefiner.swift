@@ -16,6 +16,8 @@ struct SentenceSegmenter {
     /// 实时识别在这段时间内仍可能修改结果，等它稳定后再切。
     static let settle = 1.8
     static let minimum = 4.0
+    /// 停顿超过这么久，就把剩下的文字定稿。
+    static let idle = 2.2
     static let comfortable = 8.0
     static let maximum = 14.0
 
@@ -54,8 +56,10 @@ struct SentenceSegmenter {
                 i += 1
             }
             if chosen == nil, hitMaximum { chosen = forced?.time ?? words[max(index, i - 1)].end + 0.1 }
-            if chosen == nil, final {
-                chosen = (words.last.map { $0.end + 0.6 } ?? segmentStart)
+            // 老师停顿了一会儿：不等下一句开口，先把已经说完的定稿。
+            let idle = !final && !hitMaximum && (words.last.map { audioEnd - $0.end >= Self.idle } ?? false)
+            if chosen == nil, final || idle {
+                chosen = (words.last.map { min(max(audioEnd, $0.end), $0.end + 0.6) } ?? segmentStart)
                 index = words.count
             }
             guard let cut = chosen, cut > segmentStart else { break }

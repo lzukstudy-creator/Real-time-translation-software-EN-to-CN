@@ -6,7 +6,10 @@ private struct AudioBufferCopy: @unchecked Sendable {
 }
 
 final class RecognitionWorker: @unchecked Sendable {
+    /// 实时识别的文字，会不断修改；只用于术语提示和判断是否有人在讲话，不直接显示。
     var onText: ((String) -> Void)?
+    /// 已经定稿的句子，只会在末尾增加。
+    var onFinal: (([FinalCaption]) -> Void)?
     var onError: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
 
@@ -23,7 +26,8 @@ final class RecognitionWorker: @unchecked Sendable {
     /// 第二遍精确识别（可选）。状态只在 queue 上读写；解码在 refineQueue 上进行。
     private let refiner: SentenceRefiner?
     private let refineQueue = DispatchQueue(label: "app.tingyi.refine", qos: .utility)
-    private var transcript = TwoPassTranscript()
+    private var captions = FinalCaptionQueue()
+    private var samplesFed = 0
     private var streamingWords: [WordStamp] = []
     private var streamingText = ""
     private var refinesInFlight = 0
@@ -125,85 +129,98 @@ final class RecognitionWorker: @unchecked Sendable {
             }
             guard output.frameLength > 0, let channel = output.floatChannelData?[0] else { return }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
-            let decoded = decoder.feed(samples)
-            refiner?.feed(samples)
-            guard decoded else { return }
-            let (text, words, _) = decoder.result()
-            streamingText = text
-            streamingWords = words
-            if let refiner {
-                for cut in segmenter.cuts(words: words, audioEnd: refiner.audioEnd,
-                                           speech: refiner.speechLevel, quiet: refiner.quietest) {
-                    if let sentence = refiner.sentence(from: cut.start, to: cut.end) {
-                        refine(sentence, required: false)
-                    }
-                }
-            }
-            publish()
+            guard feed(samples) else { return }
+            updateStreaming()
+            cut(final: false)
         }
     }
 
-    /// 在 queue 上调用：合成两遍识别的结果并通知界面。
-    private func publish() {
-        let text = transcript.compose(streaming: streamingWords, fallback: streamingText)
+    /// 以下都在 queue 上调用。
+    private var audioEnd: Double { Double(samplesFed) / 16000 }
+
+    private func feed(_ samples: [Float]) -> Bool {
+        samplesFed += samples.count
+        refiner?.feed(samples)
+        return decoder.feed(samples)
+    }
+
+    private func updateStreaming() {
+        let (text, words, _) = decoder.result()
+        streamingText = text
+        streamingWords = words
         guard text != lastText else { return }
         lastText = text
         onText?(text)
     }
 
-    /// 在 queue 上调用。
-    private func refine(_ sentence: PendingSentence, required: Bool, done: (() -> Void)? = nil) {
-        guard let refiner else { done?(); return }
-        if !required && refinesInFlight >= Self.maximumRefinesInFlight {
-            NSLog("课译二次识别积压，跳过 %.1f–%.1f 秒，保留实时字幕", sentence.start, sentence.end)
-            return
+    /// 切出已经说完的段落，逐段定稿。
+    private func cut(final: Bool) {
+        let cuts: [(start: Double, end: Double)]
+        if let refiner {
+            cuts = segmenter.cuts(words: streamingWords, audioEnd: audioEnd, final: final,
+                                  speech: refiner.speechLevel, quiet: refiner.quietest)
+        } else {
+            // 没有二次识别：没有音频可查，只按句末标点和长度切。
+            cuts = segmenter.cuts(words: streamingWords, audioEnd: audioEnd, final: final,
+                                  speech: 1, quiet: { from, _ in (from + 0.02, 0.2) })
         }
+        for cut in cuts {
+            let id = captions.open(start: cut.start, end: cut.end)
+            if let refiner, let sentence = refiner.sentence(from: cut.start, to: cut.end),
+               final || refinesInFlight < Self.maximumRefinesInFlight {
+                refine(sentence, slot: id)
+            } else {
+                if refiner != nil { NSLog("课译二次识别积压，%.1f–%.1f 秒使用实时结果", cut.start, cut.end) }
+                resolve(id, from: cut.start, to: cut.end, refined: nil)
+            }
+        }
+    }
+
+    private func resolve(_ id: Int, from start: Double, to end: Double, refined: String?) {
+        var text = refined ?? ""
+        if text.isEmpty {
+            let live = FinalCaptionQueue.streaming(streamingWords, from: start, to: end)
+            // 精确识别认为是噪声、实时识别也只听到一两个词时，不显示。
+            if refined == nil || live.count >= 3 { text = live.text }
+        }
+        let added = captions.resolve(id, text: text, audioEnd: audioEnd)
+        if !added.isEmpty { onFinal?(added) }
+    }
+
+    /// 暂停收声时调用：补一小段静音让识别收尾，把还没显示的话定稿。
+    func flush() {
+        queue.async { [self] in
+            _ = feed(Array(repeating: 0, count: 24000))
+            updateStreaming()
+            cut(final: true)
+        }
+    }
+
+    /// 在 queue 上调用。
+    private func refine(_ sentence: PendingSentence, slot: Int) {
+        guard let refiner else { return }
         refinesInFlight += 1
         refineQueue.async { [self] in
             let segment = refiner.decode(sentence)
             queue.async { [self] in
                 refinesInFlight -= 1
-                if let segment {
-                    transcript.add(segment)
-                    publish()
-                }
-                done?()
+                resolve(slot, from: sentence.start, to: sentence.end, refined: segment?.text)
             }
         }
     }
 
-    func finish(completion: @escaping (String) -> Void) {
+    /// 停止收声：等最后几句定稿后，给出全部句子。
+    func finish(completion: @escaping ([FinalCaption]) -> Void) {
         lock.lock()
         accepting = false
         lock.unlock()
         queue.async { [self] in
             decoder.finish()
-            let (text, words, _) = decoder.result()
-            streamingText = text
-            streamingWords = words
-            var remaining: [PendingSentence] = []
-            if let refiner {
-                for cut in segmenter.cuts(words: words, audioEnd: refiner.audioEnd, final: true,
-                                           speech: refiner.speechLevel, quiet: refiner.quietest) {
-                    if let sentence = refiner.sentence(from: cut.start, to: cut.end) { remaining.append(sentence) }
-                }
-            }
-            guard !remaining.isEmpty else {
-                // 等已在处理的句子完成后再给出最终文本。
-                refineQueue.async { [self] in
-                    queue.async { [self] in
-                        completion(transcript.compose(streaming: streamingWords, fallback: streamingText))
-                    }
-                }
-                return
-            }
-            let group = DispatchGroup()
-            for sentence in remaining {
-                group.enter()
-                refine(sentence, required: true) { group.leave() }
-            }
-            group.notify(queue: queue) { [self] in
-                completion(transcript.compose(streaming: streamingWords, fallback: streamingText))
+            updateStreaming()
+            cut(final: true)
+            // refineQueue 是串行的：排在最后的任务执行时，前面的句子都已经识别完。
+            refineQueue.async { [self] in
+                queue.async { [self] in completion(captions.captions) }
             }
         }
     }

@@ -75,10 +75,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var sessionStartedDate = Date()
     private var lectureSummary: String?
     private var submittedSegments: [Int: String] = [:]
+    /// 已经收到的定稿句数，以及已经显示出来的句数（中文译好后和英文一起显示，只增不减）。
+    private var visibleLines = 0
+    private var lineArrival: [Int: Double] = [:]
+    private static let chineseWait = 3.0
     private var translationID = 0
     private var displayedTranslationID = 0
-    private var lastTranslationSubmit = 0.0
-    private var translationScheduled = false
     private var sessionStartedUptime = 0.0
     private var pendingFinalTranslationID: Int?
     private var pendingClose = false
@@ -88,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var reviewEnglish = ""
     private var reviewContent = ""
     private var englishCaptions: String {
-        captionTimeline.lines.isEmpty ? "Waiting for speech…" : captionTimeline.lines.enumerated().map { index, line in
+        visibleLines == 0 ? "Waiting for speech…" : captionTimeline.lines.prefix(visibleLines).enumerated().map { index, line in
             CaptionTimeline.stampPrefix(captionStamp(index)) + line.english
         }.joined(separator: "\n\n")
     }
@@ -213,7 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.setContentSize(NSSize(width: size[0], height: size[1]))
         }
         if environment["TINGYI_SNAPSHOT_DEMO"] == "1" {
-            handleEnglish("Every time you make a recursive call, a new stack frame is pushed onto the call stack. If you forget the base case, the function keeps calling itself. In big O notation, a naive recursive Fibonacci is exponential.")
+            handleLiveEnglish("Every time you make a recursive call, a new stack frame is pushed onto the call stack. If you forget the base case, the function keeps calling itself. In big O notation, a naive recursive Fibonacci is exponential.")
+            appendCaptions(FinalCaptionQueue.sentences(englishText).enumerated().map {
+                FinalCaption(index: $0.offset, text: $0.element, start: 0, age: 0)
+            })
             for (index, chinese) in ["每次进行递归调用时，都会有一个新的栈帧被压入调用栈。", "如果忘记了基本情况，函数就会不停地调用自己。"].enumerated()
                 where captionTimeline.lines.indices.contains(index) {
                 _ = captionTimeline.applyTranslation(segment: index, english: captionTimeline.lines[index].english, chinese: chinese)
@@ -784,6 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             capture.pause()
             isPaused = true
+            worker?.flush()
             // 暂停期间不计入自动停止的静音时长。
             silenceTimer?.invalidate()
             silenceTimer = nil
@@ -849,8 +855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             markButton?.title = "标记重点"
             lectureSummary = nil
             submittedSegments = [:]
-            lastTranslationSubmit = 0
-            translationScheduled = false
+            visibleLines = 0
+            lineArrival = [:]
             displayedTranslationID = translationID
             isReviewing = false
             reviewButton.title = "回看"
@@ -884,7 +890,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                 if text.rangeOfCharacter(from: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")) != nil {
                                     self.lastSoundUptime = ProcessInfo.processInfo.systemUptime
                                 }
-                                self.handleEnglish(text)
+                                self.handleLiveEnglish(text)
+                            }
+                        }
+                        ready.onFinal = { [weak self] captions in
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.sessionGeneration == generation else { return }
+                                self.appendCaptions(captions)
                             }
                         }
                         ready.onError = { [weak self] message in
@@ -975,18 +987,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusLabel.stringValue = "正在完成字幕并保存…"
         if let worker {
             self.worker = nil
-            worker.finish { [weak self] text in
+            worker.finish { [weak self] captions in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sessionGeneration == generation else { return }
-                    if !text.isEmpty {
-                        // 二次精确识别会修改较早的句子，最终文本不一定以当前字幕开头，同样要显示。
-                        if text.hasPrefix(self.englishText) || worker.refining {
-                            self.handleEnglish(text)
-                        } else {
-                            self.archive?.setEnglish(text)
-                        }
-                        self.submitTranslation()
-                    }
+                    self.appendCaptions(captions)
                     self.waitForFinalTranslation(message: message, generation: generation)
                 }
             }
@@ -1114,12 +1118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         levelIndicator.level = 0
     }
 
-    private func handleEnglish(_ text: String) {
+    /// 还会变化的实时文字：只更新专业词提示。
+    private func handleLiveEnglish(_ text: String) {
         englishText = text
-        captionTimeline.updateEnglish(text)
-        let now = sessionStartedUptime > 0 ? max(0, ProcessInfo.processInfo.systemUptime - sessionStartedUptime) : 0
-        for index in captionTimeline.lines.indices where segmentTimes[index] == nil { segmentTimes[index] = now }
-        archive?.setEnglish(text)
         let recent = String(text.suffix(450))
         let context = String(text.suffix(1400))
         let hints = glossary?.suggestions(in: recent, context: context) ?? []
@@ -1130,12 +1131,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         liveHint = hints.isEmpty ? "专业词提示会显示在这里" :
             hints.map { "\($0.english) → \($0.chinese)" }.joined(separator: "    ·    ")
         if !isReviewing { hintLabel.stringValue = liveHint }
+    }
+
+    /// 收到定稿的句子：加到末尾，送去翻译；之后不再修改或重新分段。
+    private func appendCaptions(_ captions: [FinalCaption]) {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let now = sessionStartedUptime > 0 ? max(0, uptime - sessionStartedUptime) : 0
+        let fresh = captions.filter { $0.index >= captionTimeline.lines.count }
+        guard !fresh.isEmpty else { return }
+        for caption in fresh {
+            let index = captionTimeline.lines.count
+            captionTimeline.append(english: caption.text)
+            segmentTimes[index] = max(index > 0 ? segmentTimes[index - 1] ?? 0 : 0, now - caption.age)
+            lineArrival[index] = uptime
+        }
+        archive?.setEnglish(captionTimeline.lines.map(\.english).joined(separator: " "))
+        submitTranslation()
         renderCaptions()
-        scheduleTranslation()
+        // 译文迟迟不来时也要把英文显示出来。
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.chineseWait + 0.05) { [weak self] in
+            self?.renderCaptions()
+        }
+    }
+
+    private func updateVisibleLines() {
+        let lines = captionTimeline.lines
+        let now = ProcessInfo.processInfo.systemUptime
+        while visibleLines < lines.count {
+            let line = lines[visibleLines]
+            let ready = englishOnly || !sessionActive || !translator.ready || line.chinese != nil || line.english.count < 4
+                || now - (lineArrival[visibleLines] ?? 0) >= Self.chineseWait
+            guard ready else { break }
+            visibleLines += 1
+        }
     }
 
     private func renderCaptions(resetFollow: Bool = false) {
         guard captionView != nil else { return }
+        updateVisibleLines()
         let live = englishOnly ? englishCaptions : fullCaptionText
         let content = isReviewing ? (englishOnly ? reviewEnglish : reviewContent) : live
         hintPill?.isHidden = englishOnly
@@ -1149,28 +1182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private var fullCaptionText: String {
-        let captions = captionTimeline.displayText(stamp: captionStamp)
+        let captions = captionTimeline.displayText(limit: visibleLines, stamp: captionStamp)
         guard let lectureSummary else { return captions }
         return captions + "\n\n────────\n\n" + lectureSummary
-    }
-
-    private func scheduleTranslation() {
-        guard !captionTimeline.lines.isEmpty else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        let interval = 1.4
-        if now - lastTranslationSubmit >= interval {
-            submitTranslation()
-            return
-        }
-        guard !translationScheduled else { return }
-        translationScheduled = true
-        let generation = sessionGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + interval - (now - lastTranslationSubmit)) { [weak self] in
-            guard let self else { return }
-            guard self.sessionGeneration == generation else { return }
-            self.translationScheduled = false
-            self.submitTranslation()
-        }
     }
 
     private func submitTranslation() {
@@ -1178,13 +1192,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             line.english.count >= 4 && submittedSegments[index] != line.english
         }
         guard !pending.isEmpty else { return }
-        lastTranslationSubmit = ProcessInfo.processInfo.systemUptime
-        let seconds = max(0, lastTranslationSubmit - sessionStartedUptime)
         for (segment, line) in pending {
             submittedSegments[segment] = line.english
             translationID += 1
             translator.submit(TranslationInput(id: translationID, session: sessionGeneration,
-                                               segment: segment, seconds: seconds,
+                                               segment: segment, seconds: segmentTimes[segment] ?? 0,
                                                english: line.english))
         }
     }
@@ -1198,7 +1210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let window = GlossaryWindow(store: glossary)
             window.onChange = { [weak self] in
                 guard let self else { return }
-                self.handleEnglish(self.englishText)
+                self.handleLiveEnglish(self.englishText)
             }
             glossaryWindow = window
         }
