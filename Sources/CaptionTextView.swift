@@ -313,6 +313,11 @@ final class CaptionTextView: NSTextView {
         storage.beginEditing()
         storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: source.length))
         var markedBlock = false
+        // 时间戳单独占左边一列：英文折行和中文都从英文的起点开始。
+        let stampFont = NSFont.monospacedDigitSystemFont(ofSize: max(11, baseSize - 5), weight: .medium)
+        let stampWidth = (("00:00:00" + CaptionTimeline.stampSeparator) as NSString)
+            .size(withAttributes: [.font: stampFont]).width
+        var blockIndent: CGFloat = 0
         if smoothFloatingCaptions, source.length > 0 {
             let paragraph = NSMutableParagraphStyle()
             let height = ceil(baseSize * 1.5)
@@ -323,21 +328,27 @@ final class CaptionTextView: NSTextView {
         }
         source.enumerateSubstrings(in: NSRange(location: 0, length: source.length), options: .byLines) {
             [self] line, range, _, _ in
-            guard let line, !line.isEmpty, range.length > 0 else { markedBlock = false; return }
+            guard let line, !line.isEmpty, range.length > 0 else { markedBlock = false; blockIndent = 0; return }
             let hasChinese = line.unicodeScalars.contains { (0x3400...0x9FFF).contains(Int($0.value)) }
             let stampLength = Self.stampLength(line)
             let starred = (line as NSString).substring(from: stampLength).hasPrefix(CaptionTimeline.markSymbol)
             if starred { markedBlock = true } else if !hasChinese { markedBlock = false }
+            if stampLength > 0 { blockIndent = stampWidth }
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 4
-            paragraph.paragraphSpacing = hasChinese ? 8 : 2
+            if smoothFloatingCaptions {
+                paragraph.minimumLineHeight = ceil(baseSize * 1.5)
+                paragraph.maximumLineHeight = ceil(baseSize * 1.5)
+            } else {
+                paragraph.lineSpacing = 4
+                paragraph.paragraphSpacing = hasChinese ? 8 : 2
+            }
+            paragraph.headIndent = blockIndent
+            paragraph.firstLineHeadIndent = stampLength > 0 ? 0 : blockIndent
             storage.addAttributes([
                 .font: hasChinese ? chineseFont : englishFont,
                 .foregroundColor: hasChinese ? primaryTextColor : secondaryTextColor
             ], range: range)
-            if !smoothFloatingCaptions {
-                storage.addAttribute(.paragraphStyle, value: paragraph, range: range)
-            }
+            storage.addAttribute(.paragraphStyle, value: paragraph, range: range)
             // 重点：英文和对应中文加淡色底，像荧光笔划过；星号用点缀色。
             if markedBlock {
                 storage.addAttribute(.backgroundColor, value: markColor.withAlphaComponent(0.16), range: range)
@@ -345,7 +356,7 @@ final class CaptionTextView: NSTextView {
             }
             if stampLength > 0 {
                 storage.addAttributes([
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: max(11, baseSize - 5), weight: .medium),
+                    .font: stampFont,
                     .foregroundColor: secondaryTextColor.withAlphaComponent(0.75),
                     .baselineOffset: 1
                 ], range: NSRange(location: range.location, length: stampLength))
