@@ -39,7 +39,7 @@ final class RecognitionWorker: @unchecked Sendable {
     var refining: Bool { refiner != nil }
 
     init(model: URL, inputFormat: AVAudioFormat, hotwords: [String] = [],
-         refineModel: URL? = nil) throws {
+         refineModel: URL? = nil, punctuationModel: URL? = nil) throws {
         guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                                sampleRate: 16000, channels: 1,
                                                interleaved: false),
@@ -72,6 +72,9 @@ final class RecognitionWorker: @unchecked Sendable {
             }
         } else {
             refiner = nil
+        }
+        if let punctuationModel, let boundary = SentenceBoundary(model: punctuationModel) {
+            captions.punctuate = { boundary.marks($0) }
         }
     }
 

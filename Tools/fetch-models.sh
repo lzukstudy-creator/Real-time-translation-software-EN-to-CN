@@ -35,6 +35,14 @@ for name, sha in files.items():
 print("实时识别模型就绪")
 PY
 
+# 句子边界（英文标点）：Edge-Punct-Casing，sherpa-onnx 导出。官方未公布校验值，这里记录首次下载的值。
+fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2" \
+    9f5e5a72c7d2829635bd074fce92b6bbd5b78da8a52e7ad8ed1be933f366b99d punct.tar.bz2
+mkdir -p "$root/Resources/PunctModel"
+tmp=$(mktemp -d); tar -xjf "$cache/punct.tar.bz2" -C "$tmp"
+cp "$tmp"/*/{model.int8.onnx,bpe.vocab,README.md} "$root/Resources/PunctModel/"
+rm -rf "$tmp"
+
 if [[ ${1:-} == --refine ]]; then
     # 二次精确识别：NVIDIA Parakeet TDT 0.6B v2（CC BY 4.0），sherpa-onnx int8 导出
     fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2" \

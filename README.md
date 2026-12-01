@@ -47,6 +47,7 @@ zsh Tools/fetch-models.sh          # 下载实时识别模型并校验 SHA-256
 |---|---|
 | `Sources/Main.swift` | 主窗口、收声流程、菜单栏 |
 | `Sources/RecognitionWorker.swift`、`StreamingDecoder.swift` | 实时语音识别 |
+| `Sources/SentenceBoundary.swift` | 判断英文句子在哪里结束（离线小模型 Edge-Punct-Casing） |
 | `Sources/SentenceRefiner.swift`、`TwoPassTranscript.swift` | 二次精确识别（带专业词加权） |
 | `Sources/ChineseTranslation.swift`、`TranslationText.swift` | 中文翻译与翻译前清理 |
 | `Sources/CaptionTextView.swift`、`CaptionStyle.swift` | 字幕显示、动画、字体与颜色 |

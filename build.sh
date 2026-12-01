@@ -32,6 +32,12 @@ elif [[ ${TINGYI_REFINE:-auto} == 1 ]]; then
     echo "找不到二次精确识别模型，请先运行 zsh Tools/fetch-models.sh --refine" >&2
     exit 1
 fi
+# 句子边界模型（约 7.5MB）：已下载（Tools/fetch-models.sh）就自动打包，没有时按停顿和词数分行。
+task_punct="$task_root/Resources/PunctModel"
+if [[ -f "$task_punct/model.int8.onnx" ]]; then
+    mkdir -p "$task_app/Contents/Resources/PunctModel"
+    cp "$task_punct"/{model.int8.onnx,bpe.vocab} "$task_app/Contents/Resources/PunctModel/"
+fi
 # 课件词表是个人资料，不在公开仓库里；没有时使用空的示例词表（内置通用技术术语仍然可用）
 if [[ -f "$task_root/Resources/coursepack.json" ]]; then
     cp "$task_root/Resources/coursepack.json" "$task_app/Contents/Resources/coursepack.json"

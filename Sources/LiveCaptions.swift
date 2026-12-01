@@ -26,15 +26,30 @@ struct LiveCaptions {
     private(set) var lines: [LiveLine] = []
     private(set) var correctedLines: Set<Int> = []
 
-    /// 句末标点：够这么多词才换行，更短的句子和下一句放在同一行。
-    static let sentenceWords = 10
+    /// 给一串词补标点（句子边界模型）；没有模型时为 nil，只用停顿和词数分行。
+    var punctuate: (([String]) -> [Character?]?)?
+    /// 模型连同已锁定的前文一起看。
+    private static let contextWords = 20
+    /// 后面至少有这么多词，模型判断的句子边界才可靠。
+    private static let lookahead = 2
+    /// 模型给当前行每个词的标点。
+    private var marks: [Character?] = []
+    /// 下一行是新句子的开头：首字母大写。
+    private var startsSentence = false
+
+    /// 一句话够这么多词才单独成行，更短的句子和下一句放在同一行。
+    static let sentenceWords = 8
     /// 没有句末标点时，停顿处至少攒够这么多词才换行。
     static let pauseWords = 14
-    static let clauseWords = 20
+    /// 逗号后面另起一个分句（I'm、it's、so…）时，够这么多词就换行。
+    static let clauseWords = 14
+    static let commaWords = 24
     /// 太长了：从这里起在连接词（and、so、but…）前换行，再长就在任何不断开短语的位置换行。
-    static let connectiveWords = 26
-    static let longWords = 36
-    static let maximumWords = 44
+    static let connectiveWords = 30
+    static let longWords = 38
+    static let maximumWords = 46
+    /// 最新一个词先不显示、等下一个词来判断句子边界；静了这么久就直接显示。
+    static let holdSilence = 1.2
     /// 词与词之间隔这么久算停顿（秒）。
     static let gap = 1.0
     /// 停顿这么久就结束当前行；词数不够时等更久，老师多半只是在想词。
@@ -42,7 +57,14 @@ struct LiveCaptions {
     static let shortPause = 6.0
     static let tinyPause = 12.0
 
-    private static let connectives: Set<String> = ["and", "so", "but", "because", "which", "then", "now", "okay", "where", "if", "when"]
+    private static let connectives: Set<String> = ["and", "so", "but", "because", "which"]
+    private static let clauseStarts: Set<String> = [
+        "i", "i'm", "i've", "i'll", "we", "we're", "we've", "we'll", "you", "you're", "you've", "he", "he's", "she", "she's",
+        "they", "they're", "it", "it's", "that's", "there", "there's", "this", "these", "let's", "here",
+        "so", "but", "and", "because", "now", "then", "okay", "what", "how", "why", "in"
+    ]
+    /// 插入语：逗号后面是它们时不算另起分句。
+    private static let fillers: Set<String> = ["you know", "i think", "i guess", "i mean", "i believe", "so on", "and so", "so that", "so to"]
     /// 以这些词结尾说明话没说完，不在后面换行。
     private static let dangling: Set<String> = [
         "a", "an", "the", "this", "these", "those", "my", "your", "our", "their", "its", "his", "her",
@@ -53,6 +75,11 @@ struct LiveCaptions {
         "i", "you", "we", "they", "he", "she", "it", "there", "very", "more", "um", "uh", "like", "also", "just", "what", "how"
     ]
 
+    /// 即使模型认为这里是句末，也不会用这些词结尾。
+    private static let neverLast: Set<String> = [
+        "a", "an", "the", "my", "your", "our", "their", "of", "from", "with", "than", "plus", "and", "or", "but", "because", "if", "um", "uh"
+    ]
+
     /// 返回内容是否有变化。
     @discardableResult
     mutating func update(words: [WordStamp], audioEnd: Double, final: Bool = false) -> Bool {
@@ -61,12 +88,15 @@ struct LiveCaptions {
         var first = words.endIndex
         while first > 0, Self.center(words[first - 1]) > boundary { first -= 1 }
         open = Array(words[first...])
+        marks = predictedMarks()
         var index = 0
         while index < open.count {
             let count = index + 1
             let isLast = index == open.count - 1
             if count >= max(shown, 1), !isLast, breaks(after: index) {
+                let kept = Array(marks.dropFirst(count))
                 close(count)
+                marks = kept
                 index = 0
                 continue
             }
@@ -76,6 +106,12 @@ struct LiveCaptions {
             close(open.count)
         }
         shown = open.count
+        // 最新的词可能是下一句的开头，等再来一个词确定了再显示。
+        if punctuate != nil, !final, let last = open.last, open.count > Self.sentenceWords,
+           audioEnd - last.end < Self.holdSilence {
+            // 只隐藏还没显示过的词，已显示的不收回。
+            shown = min(open.count, max(open.count - 1, previouslyShown(before)))
+        }
         applyCorrections(final: final)
         render()
         return lines != before
@@ -87,10 +123,21 @@ struct LiveCaptions {
         let word = open[index], next = open[index + 1]
         if count >= Self.maximumWords { return true }
         if Self.endsSentence(word.text) { return count >= Self.sentenceWords }
-        if let mark = word.text.last, ",;:".contains(mark) { return count >= Self.clauseWords }
+        let settled = open.count - count >= Self.lookahead
+        let mark = settled && index < marks.count ? marks[index] : nil
+        if let mark, ".?!".contains(mark), !Self.neverLast.contains(Self.key(word.text)) { return count >= Self.sentenceWords }
         if Self.dangling.contains(Self.key(word.text)) { return false }
+        if mark == "," || word.text.last == "," {
+            if count >= Self.commaWords { return true }
+            let second = index + 2 < open.count ? Self.key(open[index + 2].text) : ""
+            return count >= Self.clauseWords && Self.clauseStarts.contains(Self.key(next.text))
+                && !Self.fillers.contains(Self.key(next.text) + " " + second)
+        }
         if count >= Self.longWords { return true }
-        if count >= Self.connectiveWords, Self.connectives.contains(Self.key(next.text)) { return true }
+        if count >= Self.connectiveWords, Self.connectives.contains(Self.key(next.text)) {
+            let second = index + 2 < open.count ? Self.key(open[index + 2].text) : ""
+            return !Self.fillers.contains(Self.key(next.text) + " " + second)
+        }
         return count >= Self.pauseWords && next.start - word.end >= Self.gap
     }
 
@@ -109,11 +156,41 @@ struct LiveCaptions {
     }
 
     private mutating func close(_ count: Int) {
-        let words = open.prefix(count).map { Word(text: $0.text, center: Self.center($0), start: $0.start) }
+        var words = open.prefix(count).map { Word(text: $0.text, center: Self.center($0), start: $0.start) }
         boundary = words.last!.center
+        if startsSentence { words[0].text = Self.capitalized(words[0].text) }
+        // 模型判断这里是句末：补上句号或问号。
+        let mark = count <= marks.count && count < open.count ? marks[count - 1] : nil
+        let text = words[count - 1].text
+        let sentence = (mark.map { ".?!".contains($0) } ?? false) && !Self.neverLast.contains(Self.key(text))
+        if let mark, sentence, !Self.endsSentence(text) {
+            words[count - 1].text = (text.last == "," ? String(text.dropLast()) : text) + String(mark)
+        }
+        startsSentence = Self.endsSentence(words[count - 1].text)
         closed.append(Line(words: words))
         open.removeFirst(count)
         shown = 0
+    }
+
+    private static func capitalized(_ text: String) -> String {
+        text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    private func predictedMarks() -> [Character?] {
+        guard let punctuate, open.count > Self.sentenceWords else { return [] }
+        var context: [String] = []
+        for line in closed.suffix(3).reversed() where context.count < Self.contextWords {
+            context = line.words.map(\.text).filter { !$0.isEmpty } + context
+        }
+        context = context.suffix(Self.contextWords).flatMap { $0.split(separator: " ").map(String.init) }
+        guard let all = punctuate(context + open.map(\.text)) else { return [] }
+        return Array(all.dropFirst(context.count))
+    }
+
+    /// 当前行上一次已经显示的词数。
+    private func previouslyShown(_ before: [LiveLine]) -> Int {
+        guard before.count > closed.count, !before[closed.count].closed else { return 0 }
+        return before[closed.count].text.split(separator: " ").count
     }
 
     private static func center(_ word: WordStamp) -> Double { (word.start + word.end) / 2 }
@@ -127,8 +204,10 @@ struct LiveCaptions {
         }
         correctedLines = []
         if lines.count > closed.count { lines.removeSubrange(closed.count...) }
-        if let first = open.first {
-            lines.append(LiveLine(text: open.map(\.text).joined(separator: " "), start: first.start, closed: false))
+        if let first = open.first, shown > 0 {
+            var texts = open.prefix(shown).map(\.text)
+            if startsSentence { texts[0] = Self.capitalized(texts[0]) }
+            lines.append(LiveLine(text: texts.joined(separator: " "), start: first.start, closed: false))
         }
     }
 

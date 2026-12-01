@@ -11,6 +11,7 @@ backup-app-*/
 # 模型权重太大（每个约 650MB），用 Tools/fetch-models.sh 下载
 Resources/EnglishModel/*.onnx
 Resources/RefineModel/
+Resources/PunctModel/
 
 # 课件词表含课程代码与课件文件名，属于个人学习资料，不公开；仓库里提供示例
 Resources/coursepack.json

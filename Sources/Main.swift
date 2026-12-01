@@ -877,7 +877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     let refineModel = AppDelegate.twoPassEnabled
                         ? Bundle.main.url(forResource: "RefineModel", withExtension: nil) : nil
                     let ready = try RecognitionWorker(model: model, inputFormat: inputFormat,
-                                                      hotwords: hotwords, refineModel: refineModel)
+                                                      hotwords: hotwords, refineModel: refineModel,
+                                                      punctuationModel: Bundle.main.url(forResource: "PunctModel", withExtension: nil))
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionGeneration == generation, self.capture.isRunning else { return }
                         self.worker = ready
