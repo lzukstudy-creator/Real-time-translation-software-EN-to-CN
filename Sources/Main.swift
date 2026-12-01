@@ -1146,13 +1146,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         scheduleTranslation()
     }
 
+    private var mainReplaced = false
+    private var mainResetPending = false
+
     private func renderCaptions(resetFollow: Bool = false) {
         guard captionView != nil else { return }
         let live = englishOnly ? englishCaptions : fullCaptionText
         let content = isReviewing ? (englishOnly ? reviewEnglish : reviewContent) : live
         hintPill?.isHidden = englishOnly
-        captionView.updateCaptions(content, fontSize: captionFontSize,
-                                   allowFollow: !isReviewing, resetFollow: resetFollow)
+        // 主窗口被悬浮或沉浸字幕替换时不排版，回到主窗口再一次补上。
+        mainResetPending = mainResetPending || resetFollow
+        if !mainReplaced {
+            captionView.updateCaptions(content, fontSize: captionFontSize,
+                                       allowFollow: !isReviewing, resetFollow: mainResetPending)
+            mainResetPending = false
+        }
         floatingWindow?.update(captions: live,
                                hint: englishOnly ? "" : liveHint, fontSize: captionFontSize,
                                resetFollow: resetFollow)
@@ -1591,6 +1599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         renderCaptions()
         floatingWindow?.show()
         window.orderOut(nil)
+        mainReplaced = true
     }
 
     @objc private func showImmersive() {
@@ -1603,11 +1612,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         renderCaptions()
         immersiveWindow?.show(on: window.screen)
         window.orderOut(nil)
+        mainReplaced = true
     }
 
     private func showMainWindow() {
         floatingWindow?.hide()
         immersiveWindow?.hide()
+        if mainReplaced {
+            mainReplaced = false
+            renderCaptions()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

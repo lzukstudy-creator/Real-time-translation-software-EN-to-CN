@@ -81,17 +81,33 @@ final class ImmersiveCaptionWindow: NSObject, NSWindowDelegate {
         returnButton?.bezelColor = palette.accentSoft
     }
 
+    /// 收起时只记下最新内容，再打开时一次补上，不在后台排版。
+    private var shown = false
+    private var pending: (captions: String, fontSize: CGFloat, resetFollow: Bool)?
+
     func show(on screen: NSScreen?) {
+        shown = true
         if let frame = (screen ?? NSScreen.main)?.visibleFrame {
             window.setFrame(frame, display: true)
+        }
+        if let pending {
+            update(captions: pending.captions, fontSize: pending.fontSize, resetFollow: pending.resetFollow)
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func hide() { window.orderOut(nil) }
+    func hide() {
+        shown = false
+        window.orderOut(nil)
+    }
 
     func update(captions: String, fontSize: CGFloat, resetFollow: Bool = false) {
+        guard shown else {
+            pending = (captions, fontSize, resetFollow || pending?.resetFollow == true)
+            return
+        }
+        pending = nil
         textView.updateCaptions(captions, fontSize: max(24, fontSize + 5), resetFollow: resetFollow)
     }
 

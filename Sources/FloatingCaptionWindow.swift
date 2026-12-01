@@ -204,14 +204,28 @@ final class FloatingCaptionWindow: NSObject, NSWindowDelegate {
         textView.latestLineRunway = textPosition.runway
     }
 
+    /// 收起时只记下最新内容，再打开时一次补上，不在后台排版。
+    private var shown = false
+    private var pending: (captions: String, hint: String, fontSize: CGFloat)?
+
     func show() {
+        shown = true
+        if let pending { update(captions: pending.captions, hint: pending.hint, fontSize: pending.fontSize) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func hide() { window.orderOut(nil) }
+    func hide() {
+        shown = false
+        window.orderOut(nil)
+    }
 
     func update(captions: String, hint: String, fontSize: CGFloat, resetFollow: Bool = false) {
+        guard shown else {
+            pending = (captions, hint, fontSize)
+            return
+        }
+        pending = nil
         let hasHint = !hint.isEmpty && hint != "专业词提示会显示在这里"
         let text = hasHint ? "术语  " + hint : ""
         if termLabel.stringValue != text {

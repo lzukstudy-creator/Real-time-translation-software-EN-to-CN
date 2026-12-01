@@ -101,6 +101,7 @@ final class CaptionTextView: NSTextView {
         updating = true
         if displayedFontSize != fontSize { clearCaptionFades() }
         var changedRange: NSRange?
+        var styleRange: NSRange?
         let newFont = captionStyle.font.font(ofSize: fontSize, weight: .regular)
         if changed, let storage = textStorage {
             let oldUnits = Array(storage.string.utf16)
@@ -118,6 +119,7 @@ final class CaptionTextView: NSTextView {
             let newRange = NSRange(location: prefix,
                                    length: newUnits.count - prefix - suffix)
             let replacement = (content as NSString).substring(with: newRange)
+            styleRange = newRange
             if newRange.length > 0 {
                 changedRange = (content as NSString).rangeOfComposedCharacterSequences(for: newRange)
             }
@@ -134,9 +136,15 @@ final class CaptionTextView: NSTextView {
         }
         if displayedFontSize != fontSize {
             font = newFont
+            styleRange = nil
         }
         displayedFontSize = fontSize
-        applyLineStyles()
+        // 只重排有变化的那几句：一节课几百句，每次都全文重排会卡住滚动。
+        if let styleRange {
+            applyLineStyles(in: styleRange)
+        } else if changed || !resetFollow {
+            applyLineStyles()
+        }
         if resetFollow {
             resumeFollowing()
         } else if shouldFollow, animationEnabled, let clip, let oldOrigin {
@@ -150,8 +158,11 @@ final class CaptionTextView: NSTextView {
             scrollToEndOfDocument(nil)
         } else if let clip, let oldOrigin {
             cancelSmoothFollow()
-            clip.scroll(to: oldOrigin)
-            enclosingScrollView?.reflectScrolledClipView(clip)
+            // 正在往上翻看：位置没被改动就不要再滚动，免得打断手势。
+            if clip.bounds.origin != oldOrigin {
+                clip.scroll(to: oldOrigin)
+                enclosingScrollView?.reflectScrolledClipView(clip)
+            }
         }
         updating = false
         if let changedRange { fadeInCaptionText(in: changedRange) }
@@ -303,30 +314,43 @@ final class CaptionTextView: NSTextView {
         updating = false
     }
 
-    private func applyLineStyles() {
+    /// 把范围扩到前后的空行为止。样式（缩进、重点底色）只在空行之间起作用，所以这样重排和全文重排结果一样。
+    private static func blockRange(around range: NSRange, in source: NSString) -> NSRange {
+        let before = source.range(of: "\n\n", options: .backwards,
+                                  range: NSRange(location: 0, length: range.location))
+        let start = before.location == NSNotFound ? 0 : NSMaxRange(before)
+        let after = source.range(of: "\n\n", options: [],
+                                 range: NSRange(location: NSMaxRange(range), length: source.length - NSMaxRange(range)))
+        let end = after.location == NSNotFound ? source.length : NSMaxRange(after)
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// changed 为 nil 时重排全文（换字号、字体、颜色）。
+    private func applyLineStyles(in changed: NSRange? = nil) {
         guard let storage = textStorage else { return }
         let source = storage.string as NSString
+        let target = changed.map { Self.blockRange(around: $0, in: source) }
+            ?? NSRange(location: 0, length: source.length)
         let baseSize = max(14, displayedFontSize > 0 ? displayedFontSize : (font?.pointSize ?? 19))
         let fontChoice = captionStyle.font
         let chineseFont = fontChoice.font(ofSize: baseSize + 1, weight: .medium)
         let englishFont = fontChoice.font(ofSize: baseSize - 1, weight: .regular)
         storage.beginEditing()
-        storage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: source.length))
+        storage.removeAttribute(.backgroundColor, range: target)
         var markedBlock = false
         // 时间戳单独占左边一列：英文折行和中文都从英文的起点开始。
         let stampFont = NSFont.monospacedDigitSystemFont(ofSize: max(11, baseSize - 5), weight: .medium)
         let stampWidth = (("00:00:00" + CaptionTimeline.stampSeparator) as NSString)
             .size(withAttributes: [.font: stampFont]).width
         var blockIndent: CGFloat = 0
-        if smoothFloatingCaptions, source.length > 0 {
+        if smoothFloatingCaptions, target.length > 0 {
             let paragraph = NSMutableParagraphStyle()
             let height = ceil(baseSize * 1.5)
             paragraph.minimumLineHeight = height
             paragraph.maximumLineHeight = height
-            storage.addAttribute(.paragraphStyle, value: paragraph,
-                                 range: NSRange(location: 0, length: source.length))
+            storage.addAttribute(.paragraphStyle, value: paragraph, range: target)
         }
-        source.enumerateSubstrings(in: NSRange(location: 0, length: source.length), options: .byLines) {
+        source.enumerateSubstrings(in: target, options: .byLines) {
             [self] line, range, _, _ in
             guard let line, !line.isEmpty, range.length > 0 else { markedBlock = false; blockIndent = 0; return }
             let hasChinese = line.unicodeScalars.contains { (0x3400...0x9FFF).contains(Int($0.value)) }

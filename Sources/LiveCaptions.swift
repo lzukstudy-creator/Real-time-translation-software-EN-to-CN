@@ -26,11 +26,32 @@ struct LiveCaptions {
     private(set) var lines: [LiveLine] = []
     private(set) var correctedLines: Set<Int> = []
 
-    static let minimumWords = 4
-    static let comfortableWords = 18
-    static let maximumWords = 30
-    /// 停顿这么久就结束当前行。
-    static let pause = 1.6
+    /// 句末标点：够这么多词才换行，更短的句子和下一句放在同一行。
+    static let sentenceWords = 10
+    /// 没有句末标点时，停顿处至少攒够这么多词才换行。
+    static let pauseWords = 14
+    static let clauseWords = 20
+    /// 太长了：从这里起在连接词（and、so、but…）前换行，再长就在任何不断开短语的位置换行。
+    static let connectiveWords = 26
+    static let longWords = 36
+    static let maximumWords = 44
+    /// 词与词之间隔这么久算停顿（秒）。
+    static let gap = 1.0
+    /// 停顿这么久就结束当前行；词数不够时等更久，老师多半只是在想词。
+    static let pause = 1.8
+    static let shortPause = 6.0
+    static let tinyPause = 12.0
+
+    private static let connectives: Set<String> = ["and", "so", "but", "because", "which", "then", "now", "okay", "where", "if", "when"]
+    /// 以这些词结尾说明话没说完，不在后面换行。
+    private static let dangling: Set<String> = [
+        "a", "an", "the", "this", "these", "those", "my", "your", "our", "their", "its", "his", "her",
+        "of", "to", "in", "on", "at", "for", "from", "with", "by", "as", "into", "about", "than", "between",
+        "and", "or", "but", "so", "because", "that", "which", "who", "if", "when", "where", "while", "then",
+        "is", "are", "was", "were", "be", "been", "am", "have", "has", "had", "do", "does", "did",
+        "will", "would", "can", "could", "should", "might", "may", "must", "not", "i'm", "you're", "we're", "it's", "that's",
+        "i", "you", "we", "they", "he", "she", "it", "there", "very", "more", "um", "uh", "like", "also", "just", "what", "how"
+    ]
 
     /// 返回内容是否有变化。
     @discardableResult
@@ -44,27 +65,47 @@ struct LiveCaptions {
         while index < open.count {
             let count = index + 1
             let isLast = index == open.count - 1
-            if count >= max(shown, Self.minimumWords), !isLast {
-                let mark = open[index].text.last
-                let sentence = mark.map { ".?!".contains($0) } ?? false
-                let clause = mark.map { ",;:".contains($0) } ?? false
-                if sentence || (clause && count >= Self.comfortableWords) || count >= Self.maximumWords {
-                    close(count)
-                    index = 0
-                    continue
-                }
+            if count >= max(shown, 1), !isLast, breaks(after: index) {
+                close(count)
+                index = 0
+                continue
             }
             index += 1
         }
-        if let last = open.last, final || audioEnd - last.end >= Self.pause,
-           final || open.count >= Self.minimumWords || last.text.last.map({ ".?!".contains($0) }) == true
-            || audioEnd - last.end >= Self.pause * 2 {
+        if let last = open.last, final || endsLine(silence: audioEnd - last.end) {
             close(open.count)
         }
         shown = open.count
         applyCorrections(final: final)
         render()
         return lines != before
+    }
+
+    /// 已经有下一个词时，能不能在这个词后面换行。
+    private func breaks(after index: Int) -> Bool {
+        let count = index + 1
+        let word = open[index], next = open[index + 1]
+        if count >= Self.maximumWords { return true }
+        if Self.endsSentence(word.text) { return count >= Self.sentenceWords }
+        if let mark = word.text.last, ",;:".contains(mark) { return count >= Self.clauseWords }
+        if Self.dangling.contains(Self.key(word.text)) { return false }
+        if count >= Self.longWords { return true }
+        if count >= Self.connectiveWords, Self.connectives.contains(Self.key(next.text)) { return true }
+        return count >= Self.pauseWords && next.start - word.end >= Self.gap
+    }
+
+    /// 还没有下一个词，安静了 silence 秒：要不要结束这一行。
+    private func endsLine(silence: Double) -> Bool {
+        guard let last = open.last else { return false }
+        if silence >= Self.tinyPause { return true }
+        if silence >= Self.shortPause { return open.count >= 6 }
+        guard silence >= Self.pause else { return false }
+        if Self.endsSentence(last.text) { return open.count >= Self.sentenceWords }
+        return open.count >= Self.pauseWords && !Self.dangling.contains(Self.key(last.text))
+    }
+
+    private static func endsSentence(_ text: String) -> Bool {
+        text.last.map { ".?!".contains($0) } ?? false
     }
 
     private mutating func close(_ count: Int) {
